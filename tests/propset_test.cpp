@@ -49,6 +49,9 @@ namespace propset
     template <> struct Editable<DemoSection::SpecType<"Items">>      { static constexpr Field value{"UI", "Items", "mm", Editor::List}; };
     template <> struct Editable<DemoSection::SpecType<"Version">>    { static constexpr Field value{"UI", "Version", nullptr, Editor::Auto, false, true, false}; };
     template <> struct State<DemoSection::SpecType<"LastTab">> : std::true_type {};
+
+    template <> struct Dependency<DemoSection::SpecType<"Enabled">>
+        : EnabledWhen<Equals<DemoSection, "Mode", uint8_t{0}>, false> {};
 }
 
 int main()
@@ -125,6 +128,28 @@ int main()
         if (sec == "Sec" && key == "Key" && val == "42") ++entries;
     });
     Check("INI serializer round-trips quoted-comma vectors and iterates entries", vecOk && entries == 1);
+
+    // Dependency traits, IsEnabled, ApplyDependencies, and OptionAt
+    const bool depInitiallyEnabled = propset::IsEnabled<DemoSection::SpecType<"Enabled">>() &&
+                                     propset::IsEnabled<DemoSection::SpecType<"Brightness">>();
+    DemoSection::Set<"Mode">(uint8_t{1});
+    const bool depDisabled = !propset::IsEnabled<DemoSection::SpecType<"Enabled">>();
+    const size_t depApplied = propset::ApplyDependencies(DemoSection::Properties);
+    const bool depForcedFalse = !DemoSection::Get<"Enabled">();
+    const size_t depIdempotent = propset::ApplyDependencies(DemoSection::Properties);
+    DemoSection::Set<"Mode">(uint8_t{0});
+    const bool depReEnabled = propset::IsEnabled<DemoSection::SpecType<"Enabled">>();
+    Check("Dependency specializer gates IsEnabled and enforces ForcedValue",
+          propset::HasDependency<DemoSection::SpecType<"Enabled">> &&
+          !propset::HasDependency<DemoSection::SpecType<"Brightness">> &&
+          depInitiallyEnabled && depDisabled && depApplied == 1 && depForcedFalse &&
+          depIdempotent == 0 && depReEnabled);
+
+    Check("OptionAt extracts newline-separated choice labels",
+          propset::OptionAt("UART\nWi-Fi\nUSB", 0) == "UART" &&
+          propset::OptionAt("UART\nWi-Fi\nUSB", 1) == "Wi-Fi" &&
+          propset::OptionAt("UART\nWi-Fi\nUSB", 2) == "USB" &&
+          propset::OptionAt("UART\nWi-Fi\nUSB", 3).empty());
 
     std::printf("\n%d check(s), %d failed\n", g_passed + g_failed, g_failed);
     return g_failed == 0 ? 0 : 1;

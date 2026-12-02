@@ -6,9 +6,12 @@
 //   - Specializing State<Spec> marks a property as persisted runtime state.
 //   - Properties with neither specialization are runtime-only.
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 
@@ -78,6 +81,137 @@ namespace propset
 
     template <typename Spec>
     concept IsState = State<std::remove_cvref_t<Spec>>::value;
+
+    // Optional specialization for properties whose enabled state or value depends on other properties.
+    // A specialization may define either or both of:
+    //   static bool IsEnabled();                  // false greys out / locks the setting in UI & API
+    //   static std::optional<T> ForcedValue();    // when engaged, automatically enforces this value
+    //
+    // Common cases can inherit from EnabledWhen<Cond> or EnabledWhen<Cond, ForcedWhenDisabled>
+    // using Equals, NotEquals, All, Any, and Not conditions.
+    template <typename Spec>
+    struct Dependency {};
+
+    template <typename Spec>
+    struct Dependency<const Spec> : Dependency<Spec> {};
+
+    template <typename Section, ConstString Name, auto Expected>
+    struct Equals
+    {
+        static bool Eval() { return Section::template Get<Name>() == Expected; }
+    };
+
+    template <typename Section, ConstString Name, auto Unexpected>
+    struct NotEquals
+    {
+        static bool Eval() { return Section::template Get<Name>() != Unexpected; }
+    };
+
+    template <typename... Conds>
+    struct All
+    {
+        static bool Eval() { return (Conds::Eval() && ...); }
+    };
+
+    template <typename... Conds>
+    struct Any
+    {
+        static bool Eval() { return (Conds::Eval() || ...); }
+    };
+
+    template <typename Cond>
+    struct Not
+    {
+        static bool Eval() { return !Cond::Eval(); }
+    };
+
+    template <typename Cond, auto... Forced>
+        requires (sizeof...(Forced) <= 1)
+    struct EnabledWhen
+    {
+        static bool IsEnabled() { return Cond::Eval(); }
+    };
+
+    template <typename Cond, auto Forced>
+    struct EnabledWhen<Cond, Forced>
+    {
+        using ValueType = std::remove_cv_t<decltype(Forced)>;
+        static bool IsEnabled() { return Cond::Eval(); }
+        static std::optional<ValueType> ForcedValue()
+        {
+            return !Cond::Eval() ? std::optional<ValueType>{Forced} : std::nullopt;
+        }
+    };
+
+    template <typename Spec>
+    concept HasEnabledRule = requires {
+        { Dependency<std::remove_cvref_t<Spec>>::IsEnabled() } -> std::convertible_to<bool>;
+    };
+
+    template <typename Spec>
+    concept HasForcedValueRule = requires {
+        { Dependency<std::remove_cvref_t<Spec>>::ForcedValue() };
+    };
+
+    template <typename Spec>
+    concept HasDependency = HasEnabledRule<Spec> || HasForcedValueRule<Spec>;
+
+    template <typename Spec>
+    bool IsEnabled()
+    {
+        if constexpr (HasEnabledRule<Spec>)
+        {
+            return static_cast<bool>(Dependency<std::remove_cvref_t<Spec>>::IsEnabled());
+        }
+        return true;
+    }
+
+    // Evaluates Dependency<Spec>::ForcedValue() if defined and updates `store` when it differs.
+    // Returns true if the stored value changed.
+    template <typename Spec, typename Store>
+    bool ApplyDependency(Store& store)
+    {
+        if constexpr (HasForcedValueRule<Spec>)
+        {
+            if (const auto forced = Dependency<std::remove_cvref_t<Spec>>::ForcedValue(); forced.has_value())
+            {
+                if (store.Get(std::remove_cvref_t<Spec>{}) != *forced)
+                {
+                    return store.Store(std::remove_cvref_t<Spec>{}, *forced);
+                }
+            }
+        }
+        return false;
+    }
+
+    // Returns the index-th newline-separated label from Field::options, or empty if out of range.
+    constexpr std::string_view OptionAt(const char* options, size_t index) noexcept
+    {
+        if (options == nullptr)
+        {
+            return {};
+        }
+
+        const std::string_view view(options);
+        size_t pos = 0;
+        size_t current = 0;
+        while (pos <= view.size())
+        {
+            const size_t nl = view.find('\n', pos);
+            const size_t end = (nl == std::string_view::npos) ? view.size() : nl;
+            if (current == index)
+            {
+                return view.substr(pos, end - pos);
+            }
+            if (nl == std::string_view::npos)
+            {
+                break;
+            }
+            pos = nl + 1;
+            ++current;
+        }
+        return {};
+    }
 
     // Editable fields included in primary persistence (excludes read-only and persist=false).
     template <typename Spec>
@@ -261,6 +395,14 @@ namespace propset
                 (VisitState<Fn, Specs>(fn, count), ...);
                 return count;
             }
+
+            template <typename Store>
+            static size_t ApplyDependencies(Store& store)
+            {
+                size_t changed = 0;
+                ((changed += ApplyDependency<Specs>(store) ? size_t{1} : size_t{0}), ...);
+                return changed;
+            }
         };
     }
 
@@ -301,5 +443,12 @@ namespace propset
     constexpr size_t ForEachState(Fn&& fn)
     {
         return Detail::SpecWalker<typename Store::SpecList>::WalkState(fn);
+    }
+
+    // Applies all Dependency<Spec>::ForcedValue() rules in `store`. Returns count of updated properties.
+    template <typename Store>
+    size_t ApplyDependencies(Store& store)
+    {
+        return Detail::SpecWalker<typename Store::SpecList>::ApplyDependencies(store);
     }
 }
