@@ -99,49 +99,150 @@ namespace propset
     struct Equals
     {
         static bool Eval() { return Section::template Get<Name>() == Expected; }
+
+        template <typename SectionNameFn, typename FormatValFn, typename JsonStrFn>
+        static void AppendJson(std::string& out, SectionNameFn&& sectionName,
+                               FormatValFn&& formatVal, JsonStrFn&& jsonStr)
+        {
+            std::string key(sectionName.template operator()<Section>());
+            key.push_back('.');
+            key.append(std::string_view(Name));
+            out += "{\"op\":\"eq\",\"key\":";
+            out += jsonStr(key);
+            out += ",\"val\":";
+            out += jsonStr(formatVal(Expected));
+            out += "}";
+        }
     };
 
     template <typename Section, ConstString Name, auto Unexpected>
     struct NotEquals
     {
         static bool Eval() { return Section::template Get<Name>() != Unexpected; }
+
+        template <typename SectionNameFn, typename FormatValFn, typename JsonStrFn>
+        static void AppendJson(std::string& out, SectionNameFn&& sectionName,
+                               FormatValFn&& formatVal, JsonStrFn&& jsonStr)
+        {
+            std::string key(sectionName.template operator()<Section>());
+            key.push_back('.');
+            key.append(std::string_view(Name));
+            out += "{\"op\":\"ne\",\"key\":";
+            out += jsonStr(key);
+            out += ",\"val\":";
+            out += jsonStr(formatVal(Unexpected));
+            out += "}";
+        }
     };
 
     template <typename... Conds>
     struct All
     {
         static bool Eval() { return (Conds::Eval() && ...); }
+
+        template <typename SectionNameFn, typename FormatValFn, typename JsonStrFn>
+        static void AppendJson(std::string& out, SectionNameFn&& sectionName,
+                               FormatValFn&& formatVal, JsonStrFn&& jsonStr)
+        {
+            out += "{\"op\":\"all\",\"args\":[";
+            bool first = true;
+            (([&] {
+                if (!first) out += ",";
+                first = false;
+                Conds::AppendJson(out, sectionName, formatVal, jsonStr);
+            }()), ...);
+            out += "]}";
+        }
     };
 
     template <typename... Conds>
     struct Any
     {
         static bool Eval() { return (Conds::Eval() || ...); }
+
+        template <typename SectionNameFn, typename FormatValFn, typename JsonStrFn>
+        static void AppendJson(std::string& out, SectionNameFn&& sectionName,
+                               FormatValFn&& formatVal, JsonStrFn&& jsonStr)
+        {
+            out += "{\"op\":\"any\",\"args\":[";
+            bool first = true;
+            (([&] {
+                if (!first) out += ",";
+                first = false;
+                Conds::AppendJson(out, sectionName, formatVal, jsonStr);
+            }()), ...);
+            out += "]}";
+        }
     };
 
     template <typename Cond>
     struct Not
     {
         static bool Eval() { return !Cond::Eval(); }
+
+        template <typename SectionNameFn, typename FormatValFn, typename JsonStrFn>
+        static void AppendJson(std::string& out, SectionNameFn&& sectionName,
+                               FormatValFn&& formatVal, JsonStrFn&& jsonStr)
+        {
+            out += "{\"op\":\"not\",\"arg\":";
+            Cond::AppendJson(out, sectionName, formatVal, jsonStr);
+            out += "}";
+        }
     };
 
     template <typename Cond, auto... Forced>
         requires (sizeof...(Forced) <= 1)
     struct EnabledWhen
     {
+        using Condition = Cond;
+        static constexpr bool kHasDepJson = true;
         static bool IsEnabled() { return Cond::Eval(); }
+
+        template <typename SectionNameFn, typename FormatValFn, typename JsonStrFn>
+        static void AppendDepJson(std::string& out, SectionNameFn&& sectionName,
+                                  FormatValFn&& formatVal, JsonStrFn&& jsonStr)
+        {
+            out += "{\"when\":";
+            Cond::AppendJson(out, sectionName, formatVal, jsonStr);
+            out += "}";
+        }
     };
 
     template <typename Cond, auto Forced>
     struct EnabledWhen<Cond, Forced>
     {
+        using Condition = Cond;
         using ValueType = std::remove_cv_t<decltype(Forced)>;
+        static constexpr bool kHasDepJson = true;
         static bool IsEnabled() { return Cond::Eval(); }
         static std::optional<ValueType> ForcedValue()
         {
             return !Cond::Eval() ? std::optional<ValueType>{Forced} : std::nullopt;
         }
+
+        template <typename SectionNameFn, typename FormatValFn, typename JsonStrFn>
+        static void AppendDepJson(std::string& out, SectionNameFn&& sectionName,
+                                  FormatValFn&& formatVal, JsonStrFn&& jsonStr)
+        {
+            out += "{\"when\":";
+            Cond::AppendJson(out, sectionName, formatVal, jsonStr);
+            out += ",\"forced\":";
+            out += jsonStr(formatVal(Forced));
+            out += "}";
+        }
     };
+
+    template <typename Spec>
+    concept HasDependencyJson = requires {
+        { Dependency<std::remove_cvref_t<Spec>>::kHasDepJson } -> std::convertible_to<bool>;
+    } && Dependency<std::remove_cvref_t<Spec>>::kHasDepJson;
+
+    template <typename Spec, typename SectionNameFn, typename FormatValFn, typename JsonStrFn>
+    void AppendDependencyJson(std::string& out, SectionNameFn&& sectionName,
+                              FormatValFn&& formatVal, JsonStrFn&& jsonStr)
+    {
+        Dependency<std::remove_cvref_t<Spec>>::AppendDepJson(out, sectionName, formatVal, jsonStr);
+    }
 
     template <typename Spec>
     concept HasEnabledRule = requires {
